@@ -1,60 +1,52 @@
-# Sentinel Backend
+# Sentinel Secure Smart Lock — Backend
 
-Express + Socket.IO + MQTT bridge for the Sentinel Secure Smart Lock dashboard.
+Express, Socket.IO, and MQTT bridge for the ESP32 Sentinel dashboard.
 
-## Run locally
+## Run on Windows (free)
 
 Requires Node.js 20 or newer.
 
-```bash
-npm install
-npm start
+1. Open PowerShell.
+2. Run:
+
+```powershell
+cd "$env:USERPROFILE\Documents\Secure_Smart_Lock\SentinelBackend"
+.\run-free.ps1
 ```
 
-The service listens on port 3001 by default, or the `PORT` environment variable.
+The script starts the backend and the LocalTunnel supervisor in the background. The current public URL is written to `active-url.txt`. Detailed logs are in `backend.log`, `backend-error.log`, `tunnel.log`, and `supervisor.log`.
 
-## Endpoints
+A Windows Startup shortcut is installed so the supervisor starts again at the next Windows sign-in. Keep the PC awake and connected to the internet while the dashboard needs to be live.
 
-- `GET /health` — service and MQTT status
-- `GET /api/state` — latest lock and MQTT state
-- `GET /api/events?limit=100` — recent access events
-- `GET /api/analytics` — event analytics
-- `POST /api/acknowledge` — acknowledge current alert
-- `POST /api/demo/event` — create a simulated dashboard event
+## Dashboard and API
 
-Socket.IO emits `snapshot` and `new-event`, and sends a `bootstrap` packet to new authenticated clients.
+The backend serves the existing Vercel dashboard through the same origin and handles its relative API/Socket.IO requests.
+
+- `GET /health` — backend, MQTT, and device heartbeat status
+- `GET /api/state` — device and MQTT state
+- `GET /api/events?limit=100` — recent events
+- `GET /api/analytics` — access analytics
+- `POST /api/acknowledge` — acknowledge the current alert
+- `POST /api/demo/event` — create a clearly labelled simulated event
+- Socket.IO — `bootstrap`, `snapshot`, and `new-event`
+
+The ESP32 publishes encrypted access events to `securelock/events` and JSON status heartbeats to `securelock/status`. The expected status interval is five seconds. The backend considers the device offline after 35 seconds without a valid heartbeat.
 
 ## Environment variables
 
-- `PORT` (default: `3001`)
-- `MQTT_URL` (default: `mqtt://broker.hivemq.com:1883`)
-- `EVENT_TOPIC` (default: `securelock/events`)
-- `STATUS_TOPIC` (default: `securelock/status`)
-- `AES_KEY` (demo default is embedded in the firmware and backend)
-- `DASHBOARD_URL` (default: current Sentinel Vercel dashboard)
-- `BASIC_AUTH_USER` and `BASIC_AUTH_PASS` (set both to protect the dashboard, API and Socket.IO)
+- `PORT` (default 3001; Windows supervisor uses 3002)
+- `MQTT_URL` (default `mqtt://broker.hivemq.com:1883`)
+- `EVENT_TOPIC` (default `securelock/events`)
+- `STATUS_TOPIC` (default `securelock/status`)
+- `AES_KEY` (demo default matches the Wokwi firmware)
+- `HEARTBEAT_TIMEOUT_MS` (default 35000)
 
-## Free demo access from outside your PC
+## Validation
 
-This backend can proxy the existing Vercel dashboard from the same origin, so the dashboard's relative API and Socket.IO connections reach this service.
+Run `node smoke-test.mjs` to exercise MQTT heartbeats, AES event decryption, access counters, lockout, intrusion/alert clearing, device timeout, and Socket.IO polling.
 
-For a temporary free demo tunnel, run the backend on your PC and expose port 3001 with a free tunnel utility such as LocalTunnel. The PC and both processes must remain running. The public tunnel address is temporary and can change when it reconnects. This is a demo arrangement, not always-on hosting.
+## Important limitations
 
-Example PowerShell:
+This is a free classroom/demo setup, not always-on cloud hosting. The PC must remain powered on and online. The free LocalTunnel URL may occasionally change if its tunnel process is restarted; the current address is recorded in `active-url.txt`.
 
-```powershell
-$env:PORT = "3001"
-$env:BASIC_AUTH_USER = "choose-a-username"
-$env:BASIC_AUTH_PASS = "choose-a-strong-password"
-npm start
-```
-
-In a second terminal:
-
-```powershell
-npx --yes localtunnel --port 3001
-```
-
-Open the tunnel URL and enter the same username/password when prompted.
-
-The public MQTT broker and demo AES key are for classroom demonstration only, not production security. Use a private broker, a unique key stored as a deployment secret, and authenticated dashboard endpoints before real-world use. The local `events.json` file is not durable cloud storage.
+The public HiveMQ broker, shared demo AES key, AES-ECB encryption, and unauthenticated demo dashboard are not appropriate for real door security. Use a private authenticated broker, stronger authenticated encryption, protected dashboard/API access, and durable storage before any real-world deployment.
