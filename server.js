@@ -65,6 +65,15 @@ let device = {
   lockout: false, door: "LOCKED", unlockRemainingMs: 0,
   lockoutRemainingMs: 0, lastSeenAt: null, acknowledged: false
 };
+
+const realAccessEvents = events.filter(e => !e.simulated && ["ACCESS", "RFID"].includes(e.type));
+device.granted = realAccessEvents.filter(e => e.type === "ACCESS" && e.result === "GRANTED").length;
+device.denied = realAccessEvents.filter(e => e.result === "DENIED").length;
+for (const event of realAccessEvents.slice().reverse()) {
+  if (event.result === "GRANTED") device.failed = 0;
+  else if (event.result === "DENIED") device.failed += 1;
+}
+
 let mqttState = { connected: false, error: null, broker: MQTT_URL };
 
 const analytics = () => {
@@ -96,6 +105,17 @@ function persist() {
 function emitSnapshot() { io.emit("snapshot", snapshot()); }
 function addEvent(event) {
   const item = { id: crypto.randomUUID(), timestamp: new Date().toISOString(), ...event };
+  if (!item.simulated) {
+    if (item.type === "ACCESS" && item.result === "GRANTED") {
+      device.granted += 1;
+      device.failed = 0;
+    } else if (["ACCESS", "RFID"].includes(item.type) && item.result === "DENIED") {
+      device.denied += 1;
+      device.failed += 1;
+    } else if (item.type === "LOCKOUT" && item.result === "CLEARED") {
+      device.failed = 0;
+    }
+  }
   events.unshift(item);
   events = events.slice(0, 500);
   persist();
