@@ -15,6 +15,7 @@ app.use(cors());
 app.use(express.json({ limit: "32kb" }));
 
 const PORT = Number(process.env.PORT || 3001);
+const HEARTBEAT_TIMEOUT_MS = Math.max(10000, Number(process.env.HEARTBEAT_TIMEOUT_MS || 35000));
 const MQTT_URL = process.env.MQTT_URL || "mqtt://broker.hivemq.com:1883";
 const EVENT_TOPIC = process.env.EVENT_TOPIC || "securelock/events";
 const STATUS_TOPIC = process.env.STATUS_TOPIC || "securelock/status";
@@ -66,31 +67,35 @@ let device = {
   lockoutRemainingMs: 0, lastSeenAt: null, acknowledged: false
 };
 
+// Restore the dashboard summary counters from persisted real device events.
+// This prevents valid event history being hidden by zero-valued defaults.
 const realAccessEvents = events.filter(e => !e.simulated && ["ACCESS", "RFID"].includes(e.type));
 device.granted = realAccessEvents.filter(e => e.type === "ACCESS" && e.result === "GRANTED").length;
 device.denied = realAccessEvents.filter(e => e.result === "DENIED").length;
-for (const event of realAccessEvents.slice().reverse()) {
-  if (event.result === "GRANTED") device.failed = 0;
-  else if (event.result === "DENIED") device.failed += 1;
+for (const event of events.slice().reverse()) {
+  if (event.simulated) continue;
+  if ((event.type === "ACCESS" && event.result === "GRANTED") ||
+      (event.type === "ALARM_CLEAR" && event.result === "GRANTED")) device.failed = 0;
+  else if (["ACCESS", "RFID"].includes(event.type) && event.result === "DENIED") device.failed += 1;
 }
 
 let mqttState = { connected: false, error: null, broker: MQTT_URL };
 
 const analytics = () => {
-  const real = events.filter(e => !e.simulated);
-  const granted = real.filter(e => e.result === "GRANTED").length;
-  const denied = real.filter(e => e.result === "DENIED").length;
+  const attempts = events.filter(e => !e.simulated && ["ACCESS", "RFID"].includes(e.type));
+  const granted = attempts.filter(e => e.type === "ACCESS" && e.result === "GRANTED").length;
+  const denied = attempts.filter(e => e.result === "DENIED").length;
   const roles = ["ADMIN", "STAFF", "GUEST"].map(name => ({
-    name, value: real.filter(e => e.role === name && e.result === "GRANTED").length
+    name, value: attempts.filter(e => e.role === name && e.result === "GRANTED").length
   }));
   const timeline = Array.from({ length: 7 }, (_, i) => {
     const d = new Date();
     d.setDate(d.getDate() - (6 - i));
     const day = d.toLocaleDateString("en-US", { weekday: "short" });
-    const dayEvents = real.filter(e => new Date(e.timestamp).toDateString() === d.toDateString());
+    const dayEvents = attempts.filter(e => new Date(e.timestamp).toDateString() === d.toDateString());
     return {
       day,
-      granted: dayEvents.filter(e => e.result === "GRANTED").length,
+      granted: dayEvents.filter(e => e.type === "ACCESS" && e.result === "GRANTED").length,
       denied: dayEvents.filter(e => e.result === "DENIED").length
     };
   });
@@ -105,6 +110,8 @@ function persist() {
 function emitSnapshot() { io.emit("snapshot", snapshot()); }
 function addEvent(event) {
   const item = { id: crypto.randomUUID(), timestamp: new Date().toISOString(), ...event };
+
+  // Keep summary cards in sync with the same real events shown in Live activity.
   if (!item.simulated) {
     if (item.type === "ACCESS" && item.result === "GRANTED") {
       device.granted += 1;
@@ -112,10 +119,18 @@ function addEvent(event) {
     } else if (["ACCESS", "RFID"].includes(item.type) && item.result === "DENIED") {
       device.denied += 1;
       device.failed += 1;
-    } else if (item.type === "LOCKOUT" && item.result === "CLEARED") {
+    } else if (item.type === "INTRUSION" && item.result === "DENIED") {
+      device.alarm = true;
+    } else if (item.type === "LOCKOUT" && item.result === "DENIED") {
+      device.lockout = true;
+    } else if (item.type === "LOCKOUT_CLEARED" || (item.type === "LOCKOUT" && item.result === "CLEARED")) {
+      device.lockout = false;
+    } else if (item.type === "ALARM_CLEAR" && item.result === "GRANTED") {
+      device.alarm = false;
       device.failed = 0;
     }
   }
+
   events.unshift(item);
   events = events.slice(0, 500);
   persist();
@@ -133,14 +148,36 @@ function parsePlainEvent(plain) {
     const i = part.indexOf("=");
     return i < 0 ? [part, ""] : [part.slice(0, i), part.slice(i + 1)];
   }));
+  const type = fields.type === "LOCKOUT" && fields.result === "CLEARED" ? "LOCKOUT_CLEARED" : (fields.type || "UNKNOWN");
   return {
-    type: fields.type || "UNKNOWN", uid: fields.uid || "", role: fields.role || "NONE",
+    type, uid: fields.uid || "", role: fields.role || "NONE",
     result: fields.result || "UNKNOWN", reason: fields.reason || "", source: "Wokwi-ESP32"
   };
 }
 function markHeartbeat() {
   device.online = true;
   device.lastSeenAt = new Date().toISOString();
+}
+
+setInterval(() => {
+  if (!device.online || !device.lastSeenAt) return;
+  const age = Date.now() - Date.parse(device.lastSeenAt);
+  if (!Number.isFinite(age) || age > HEARTBEAT_TIMEOUT_MS) {
+    device.online = false;
+    device.door = "LOCKED";
+    device.unlockRemainingMs = 0;
+    emitSnapshot();
+  }
+}, 5000).unref();
+
+function asFlag(value, fallback) {
+  if (value === undefined || value === null || value === "") return fallback;
+  if (typeof value === "boolean") return value;
+  if (typeof value === "number") return value !== 0;
+  const normalized = String(value).toLowerCase();
+  if (["true", "1", "yes", "on"].includes(normalized)) return true;
+  if (["false", "0", "no", "off"].includes(normalized)) return false;
+  return fallback;
 }
 
 const client = mqtt.connect(MQTT_URL, {
@@ -178,19 +215,41 @@ client.on("message", (topic, payload) => {
   if (topic === STATUS_TOPIC) {
     try {
       const status = JSON.parse(raw);
+      if (!status || typeof status !== "object" || Array.isArray(status)) return;
+      const hasTelemetry = status.online === true || status.status === "online" ||
+        ["granted", "denied", "failed", "alarm", "lockout", "door"].some(key => Object.prototype.hasOwnProperty.call(status, key));
+      if (!hasTelemetry) return;
+      if (status.online === false || status.status === "offline") {
+        device.online = false;
+        device.lastSeenAt = new Date().toISOString();
+        emitSnapshot();
+        return;
+      }
       markHeartbeat();
-      if (Number.isFinite(Number(status.granted))) device.granted = Number(status.granted);
-      if (Number.isFinite(Number(status.denied))) device.denied = Number(status.denied);
-      if (Number.isFinite(Number(status.failed))) device.failed = Number(status.failed);
-      device.alarm = Boolean(Number(status.alarm));
-      device.lockout = Boolean(Number(status.lockout));
-      device.door = "LOCKED";
+      for (const key of ["granted", "denied", "failed", "unlockRemainingMs", "lockoutRemainingMs"]) {
+        if (status[key] !== undefined && status[key] !== null && status[key] !== "" && Number.isFinite(Number(status[key]))) {
+          device[key] = Number(status[key]);
+        }
+      }
+      device.alarm = asFlag(status.alarm, device.alarm);
+      device.lockout = asFlag(status.lockout, device.lockout);
+      if (typeof status.door === "string" && ["LOCKED", "UNLOCKED"].includes(status.door.toUpperCase())) {
+        device.door = status.door.toUpperCase();
+      }
       emitSnapshot();
-    } catch {}
+    } catch (err) {
+      mqttState.error = "Status decode failed: " + err.message;
+      emitSnapshot();
+    }
   }
 });
 
-app.get("/health", (_q, res) => res.json({ ok: true, mqtt: mqttState.connected }));
+app.get("/health", (_q, res) => res.json({
+  ok: true,
+  mqtt: mqttState.connected,
+  deviceOnline: device.online,
+  lastSeenAt: device.lastSeenAt
+}));
 app.get("/api/state", (_q, res) => res.json(snapshot()));
 app.get("/api/events", (q, res) => res.json(events.slice(0, Math.min(500, Math.max(1, Number(q.query.limit) || 100)))));
 app.get("/api/analytics", (_q, res) => res.json(analytics()));
@@ -213,8 +272,6 @@ app.post("/api/demo/event", (q, res) => {
   res.json({ ok: true });
 });
 
-// Serve the already-deployed dashboard through this same origin. Its relative
-// /api/* and /socket.io/* requests then reach this backend without frontend edits.
 app.use(async (req, res, next) => {
   if (req.path.startsWith("/api/") || req.path.startsWith("/socket.io")) return next();
   if (req.method !== "GET" && req.method !== "HEAD") return next();
