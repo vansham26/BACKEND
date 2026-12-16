@@ -19,7 +19,28 @@ const MQTT_URL = process.env.MQTT_URL || "mqtt://broker.hivemq.com:1883";
 const EVENT_TOPIC = process.env.EVENT_TOPIC || "securelock/events";
 const STATUS_TOPIC = process.env.STATUS_TOPIC || "securelock/status";
 const AES_KEY = process.env.AES_KEY || "214567891032547698BADCFE11223344";
+const DASHBOARD_URL = process.env.DASHBOARD_URL || "https://dashboard-n36yinbnb-vansham.vercel.app";
+const BASIC_AUTH_USER = process.env.BASIC_AUTH_USER || "";
+const BASIC_AUTH_PASS = process.env.BASIC_AUTH_PASS || "";
 const historyPath = path.join(process.cwd(), "events.json");
+
+if (BASIC_AUTH_USER && BASIC_AUTH_PASS) {
+  app.use((req, res, next) => {
+    const header = req.headers.authorization || "";
+    const [scheme, token] = header.split(" ");
+    let supplied = "";
+    try { supplied = Buffer.from(token || "", "base64").toString("utf8"); } catch {}
+    const expected = BASIC_AUTH_USER + ":" + BASIC_AUTH_PASS;
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(expected);
+    const valid = scheme === "Basic" && a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (!valid) {
+      res.setHeader("WWW-Authenticate", 'Basic realm="Sentinel Secure Dashboard"');
+      return res.status(401).send("Authentication required");
+    }
+    next();
+  });
+}
 
 let events = [];
 try { events = JSON.parse(fs.readFileSync(historyPath, "utf8")); } catch {}
@@ -155,6 +176,32 @@ app.post("/api/demo/event", (q, res) => {
     reason: "Dashboard demo event", source: "Sentinel demo", simulated: true
   });
   res.json({ ok: true });
+});
+
+// Serve the already-deployed dashboard through this same origin. Its relative
+// /api/* and /socket.io/* requests then reach this backend without frontend edits.
+app.use(async (req, res, next) => {
+  if (req.path.startsWith("/api/") || req.path.startsWith("/socket.io")) return next();
+  if (req.method !== "GET" && req.method !== "HEAD") return next();
+  try {
+    const target = new URL(req.originalUrl, DASHBOARD_URL);
+    const upstream = await fetch(target, {
+      method: req.method,
+      headers: {
+        accept: req.headers.accept || "*/*",
+        "user-agent": req.headers["user-agent"] || "Sentinel-Dashboard-Proxy"
+      }
+    });
+    res.status(upstream.status);
+    for (const name of ["content-type", "cache-control", "etag", "last-modified", "expires", "vary", "location"]) {
+      const value = upstream.headers.get(name);
+      if (value) res.setHeader(name, value);
+    }
+    const body = req.method === "HEAD" ? null : Buffer.from(await upstream.arrayBuffer());
+    res.end(body);
+  } catch (error) {
+    res.status(502).type("text/plain").send("Sentinel dashboard proxy failed: " + error.message);
+  }
 });
 
 io.on("connection", socket => socket.emit("bootstrap", {
