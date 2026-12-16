@@ -42,6 +42,21 @@ if (BASIC_AUTH_USER && BASIC_AUTH_PASS) {
   });
 }
 
+if (BASIC_AUTH_USER && BASIC_AUTH_PASS) {
+  io.use((socket, next) => {
+    const header = socket.handshake.headers.authorization || "";
+    const [scheme, token] = header.split(" ");
+    let supplied = "";
+    try { supplied = Buffer.from(token || "", "base64").toString("utf8"); } catch {}
+    const expected = BASIC_AUTH_USER + ":" + BASIC_AUTH_PASS;
+    const a = Buffer.from(supplied);
+    const b = Buffer.from(expected);
+    const valid = scheme === "Basic" && a.length === b.length && crypto.timingSafeEqual(a, b);
+    if (!valid) return next(new Error("Authentication required"));
+    next();
+  });
+}
+
 let events = [];
 try { events = JSON.parse(fs.readFileSync(historyPath, "utf8")); } catch {}
 
